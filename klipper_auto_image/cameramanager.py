@@ -1,233 +1,197 @@
 import asyncio
 import time
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
-from uuid import UUID
-from zoneinfo import ZoneInfo
 
-import requests
+import httpx
 
 from klipper_auto_image import custom_logger as logger
-from klipper_auto_image.utils import Frame, PrintSession
+from klipper_auto_image.image_utils import ImageDecodeError, decode_bytes_to_bgr_array
+from klipper_auto_image.utils import TZ, Frame, PrintSession
 
-TZ = ZoneInfo("Europe/Oslo")
+DEFAULT_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
-class SnapshotArgs:
-    uuid: UUID
-    cams: tuple[str]
-    cam_names: tuple[str]
-    data_out_dir: Path
-    frame_index: int
+class Camera:
+    name: str
+    uri: str
 
 
-from klipper_auto_image.image_utils import decode_bytes_to_bgr_array
-
-
+# LLM Generated:
 class CameraManager:
-    def __init__(self):
-        self._cams = []
-        self._cam_names = []
+    """
+    Captures a snapshot from every camera at a fixed interval while capturing is on.
+
+    The controller drives it with start_session()/end_session() and
+    start_capture()/stop_capture(). If a frame queue is given, every saved image is
+    also decoded and put in the queue (e.g. for defect detection). When the queue
+    is full, the oldest frame is dropped to avoid stalling caused by a full queue
+    """
+
+    def __init__(
+        self,
+        cams: list[dict],
+        fps: float,
+        frame_queue: asyncio.Queue[Frame] | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,  # for tests
+    ):
+        self._cams = [Camera(name=cam["name"], uri=cam["uri"]) for cam in cams]
+        self._interval = 1 / fps
+        self._timeout = min(DEFAULT_TIMEOUT_SECONDS, self._interval)
+        self._frame_queue = frame_queue
+        self._transport = transport
+
+        self._session: PrintSession | None = None
         self._frame_index = 0
-        self._fps = 1
-        self._configured = False
+        self._capturing = False
+        self._capture_changed = asyncio.Event()
+        self._failing: dict[str, bool] = {cam.name: False for cam in self._cams}
 
-    def configure(self, print_session: PrintSession, cams: list[dict], fps: int):
-        self._cams = []
-        self._cam_names = []
-        self._frame_index = 0
-        self._uuid = print_session.print_session_id
-        self._fps = fps
-        self._data_out_dir = print_session.data_out_dir
-        self._register_cameras(cams)
-        self._setup_directories()
-        self._configured = True
-
-    async def run(self, ready: Callable[..., bool]):
-        next_shot = time.monotonic()
-        while True:
-            next_shot += 1 / self._fps
-            await asyncio.sleep(max(0.0, next_shot - time.monotonic()))
-
-            if ready() and self._configured:
-                # t = datetime.now(TZ).strftime("%Y%m%d-%H%M%S")
-                # logger.info("New image should be captured now: %s", t)
-                self._frame_index += 1
-
-                # In case self._capture_images() is still running in thread while
-                # configure() is called
-                snapshot_args = SnapshotArgs(
-                    self._uuid,
-                    tuple(self._cams),
-                    tuple(self._cam_names),
-                    self._data_out_dir,
-                    self._frame_index,
-                )
-                await asyncio.to_thread(self._capture_images, snapshot_args)
-
-    def _register_cameras(self, cams: list[dict]):
         logger.info("Will capture images from the following cameras:")
-        for requested_cam in cams:
-            self._cams.append(requested_cam["uri"])
-            self._cam_names.append(requested_cam["name"])
-            logger.info("%s (%s)", requested_cam["uri"], requested_cam["name"])
+        for cam in self._cams:
+            logger.info("%s (%s)", cam.name, cam.uri)
 
-    def _setup_directories(self):
-        for name in self._cam_names:
-            cam_dir = self._data_out_dir / name
-            cam_dir.mkdir(parents=True, exist_ok=True)
-            logger.debug("Created directory %s", cam_dir)
-
-    def _capture_images(self, snapshot_args: SnapshotArgs):
-        uuid = snapshot_args.uuid
-        cams = snapshot_args.cams
-        cam_names = snapshot_args.cam_names
-        frame_index = snapshot_args.frame_index
-        data_out_dir = snapshot_args.data_out_dir
-
-        for cam, name in zip(cams, cam_names):
-            t = datetime.now(TZ).strftime("%Y%m%d-%H%M%S")
-            path = (
-                data_out_dir
-                / name
-                / f"frame_{frame_index}_id_{uuid}_time_{t}_{name}.jpg"
-            )
+    def start_session(self, session: PrintSession):
+        self._session = session
+        self._frame_index = 0
+        for cam in self._cams:
+            cam_dir = session.data_out_dir / cam.name
             try:
-                response = requests.get(cam, timeout=5)
-                response.raise_for_status()
-                data = response.content
-                path.write_bytes(data)
+                cam_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                logger.warning("Could not create directory %s: %s", cam_dir, e)
 
-                logger.debug("Captured %s", path)
+    def end_session(self):
+        self.stop_capture()
+        self._session = None
 
-            except requests.exceptions.ConnectionError:
-                logger.debug(
-                    "Camera %s is unavailable at %s",
-                    name,
-                    cam,
-                )
+    def start_capture(self):
+        self._capturing = True
+        self._capture_changed.set()
 
-            except requests.exceptions.Timeout:
-                logger.debug(
-                    "Timed out getting snapshot from camera %s (%s)",
-                    name,
-                    cam,
-                )
+    def stop_capture(self):
+        self._capturing = False
+        self._capture_changed.set()
 
-            except requests.exceptions.HTTPError as exc:
-                logger.debug(
-                    "Camera %s (%s) returned HTTP %s",
-                    name,
-                    cam,
-                    exc.response.status_code if exc.response is not None else "unknown",
-                )
+    async def run(self):
+        async with httpx.AsyncClient(
+            timeout=self._timeout, transport=self._transport
+        ) as client:
+            while True:
+                if not self._capturing:
+                    await self._wait_for_capture_change()
+                    continue
+                await self._capture_until_changed(client)
 
-            except OSError:
-                logger.debug("Pillow failed when capturing from %s", cam)
-
-
-class CameraMonitor(CameraManager):
-    def __init__(self, maxsize=10):
-        super().__init__()
-        self._frame_queue: asyncio.Queue[Frame] = asyncio.Queue(maxsize=maxsize)
-
-    def configure(self, print_session: PrintSession, cams: list[dict], fps: int):
-        super().configure(print_session, cams, fps)
-        self._reset_frame_queue()
-
-    async def run(self, ready: Callable[..., bool]):
+    async def _capture_until_changed(self, client: httpx.AsyncClient):
+        # First frame immediately, then every interval. Returns as soon as capture
+        # is started or stopped again, so a new session restarts the schedule.
         next_shot = time.monotonic()
         while True:
-            next_shot += 1 / self._fps
-            await asyncio.sleep(max(0.0, next_shot - time.monotonic()))
+            await self._capture_round(client)
+            next_shot += self._interval
+            now = time.monotonic()
+            if next_shot < now:
+                # Fell behind: skip the missed shots instead of firing them back to back
+                logger.debug("Capture fell behind schedule, skipping missed frames")
+                next_shot = now + self._interval
+            if await self._wait_for_capture_change(timeout=next_shot - now):
+                return
 
-            if ready() and self._configured:
-                # t = datetime.now(TZ).strftime("%Y%m%d-%H%M%S")
-                # logger.info("New image should be captured now: %s", t)
-                self._frame_index += 1
+    async def _wait_for_capture_change(self, timeout: float | None = None) -> bool:
+        """Waits until capture is started/stopped or the timeout passes. Returns
+        True if capture changed."""
+        self._capture_changed.clear()
+        try:
+            await asyncio.wait_for(self._capture_changed.wait(), timeout)
+        except TimeoutError:
+            return False
+        return True
 
-                # In case self._capture_images() is still running in thread while
-                # configure() is called
-                snapshot_args = SnapshotArgs(
-                    self._uuid,
-                    tuple(self._cams),
-                    tuple(self._cam_names),
-                    self._data_out_dir,
-                    self._frame_index,
-                )
-                images = await asyncio.to_thread(
-                    self._capture_and_queue_images, snapshot_args
-                )
-                for cam_name, image in images.items():
-                    frame = Frame(
-                        self._uuid,
-                        datetime.now(TZ),
-                        decode_bytes_to_bgr_array(image),
-                        cam_name,
-                        Path("dummypath"),
-                    )
-                    await self._frame_queue.put(frame)
-
-    async def next_frame(self):
-        frame = await self._frame_queue.get()
-        return frame
-
-    def _reset_frame_queue(self):
-        while True:
-            try:
-                self._frame_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-
-    def _capture_and_queue_images(self, snapshot_args: SnapshotArgs):
-        uuid = snapshot_args.uuid
-        cams = snapshot_args.cams
-        cam_names = snapshot_args.cam_names
-        frame_index = snapshot_args.frame_index
-        data_out_dir = snapshot_args.data_out_dir
-        images = {}
-        for cam, name in zip(cams, cam_names):
-            t = datetime.now(TZ).strftime("%Y%m%d-%H%M%S")
-            path = (
-                data_out_dir
-                / name
-                / f"frame_{frame_index}_id_{uuid}_time_{t}_{name}.jpg"
+    async def _capture_round(self, client: httpx.AsyncClient):
+        # Keep a local reference: the session may end while the round is running,
+        # and its images must still go to its own folder
+        session = self._session
+        if session is None:
+            logger.warning("Capture is on but no session is active, skipping frame")
+            return
+        self._frame_index += 1
+        frame_index = self._frame_index
+        taken_at = datetime.now(TZ)
+        await asyncio.gather(
+            *(
+                self._capture_camera(client, cam, session, frame_index, taken_at)
+                for cam in self._cams
             )
-            try:
-                response = requests.get(cam, timeout=5)
-                response.raise_for_status()
-                data = response.content
-                images[name] = data
-                path.write_bytes(data)
+        )
 
-                logger.debug("Captured %s", path)
+    async def _capture_camera(
+        self,
+        client: httpx.AsyncClient,
+        cam: Camera,
+        session: PrintSession,
+        frame_index: int,
+        taken_at: datetime,
+    ):
+        try:
+            response = await client.get(cam.uri)
+            response.raise_for_status()
+        except httpx.HTTPError as e:
+            self._mark_failing(cam, e)
+            return
+        except Exception:
+            logger.exception("Unexpected error fetching from camera %s", cam.name)
+            return
+        self._mark_working(cam)
 
-            except requests.exceptions.ConnectionError:
-                logger.debug(
-                    "Camera %s is unavailable at %s",
-                    name,
-                    cam,
-                )
+        data = response.content
+        stamp = (
+            taken_at.strftime("%Y%m%dT%H%M%S") + f".{taken_at.microsecond // 1000:03d}"
+        )
+        path = (
+            session.data_out_dir
+            / cam.name
+            / f"frame_{frame_index:06d}_{cam.name}_{stamp}.jpg"
+        )
+        try:
+            await asyncio.to_thread(path.write_bytes, data)
+        except OSError as e:
+            logger.warning("Could not write image %s: %s", path, e)
+            return
+        logger.debug("Captured %s", path)
 
-            except requests.exceptions.Timeout:
-                logger.debug(
-                    "Timed out getting snapshot from camera %s (%s)",
-                    name,
-                    cam,
-                )
+        if self._frame_queue is not None:
+            await self._queue_frame(
+                self._frame_queue, cam, session, taken_at, path, data
+            )
 
-            except requests.exceptions.HTTPError as exc:
-                logger.debug(
-                    "Camera %s (%s) returned HTTP %s",
-                    name,
-                    cam,
-                    exc.response.status_code if exc.response is not None else "unknown",
-                )
+    async def _queue_frame(self, queue, cam, session, taken_at, path, data):
+        try:
+            image = await asyncio.to_thread(decode_bytes_to_bgr_array, data)
+        except ImageDecodeError as e:
+            logger.warning("Could not decode image from camera %s: %s", cam.name, e)
+            return
+        frame = Frame(
+            frame_id=session.print_session_id,
+            frame_timestamp=taken_at,
+            frame=image,
+            cam_name=cam.name,
+            path=path,
+        )
+        if queue.full():
+            queue.get_nowait()  # drop the oldest frame
+        queue.put_nowait(frame)
 
-            except OSError:
-                logger.debug("Pillow failed when capturing from %s", cam)
+    def _mark_failing(self, cam: Camera, error: Exception):
+        reason = f"{type(error).__name__}: {error}"
+        if not self._failing[cam.name]:
+            logger.warning("Camera %s (%s) failed: %s", cam.name, cam.uri, reason)
+            self._failing[cam.name] = True
+        else:
+            logger.debug("Camera %s still failing: %s", cam.name, reason)
 
-        return images
+    def _mark_working(self, cam: Camera):
+        if self._failing[cam.name]:
+            logger.info("Camera %s is working again", cam.name)
+            self._failing[cam.name] = False

@@ -10,13 +10,21 @@ version = "0.0.1"
 dependencies = [
     "anyio>=4.15.1",
     "fastapi[standard]>=0.142.4",
+    "httpx>=0.28.1",
     "onnxruntime>=1.30.0",
     "opencv-python>=5.0.0.93",
     "pillow>=12.3.0",
-    "requests>=2.34.2",
     "rich>=15.0.0",
     "websockets>=16.1.1",
 ]
 
 [tool.setuptools]
 packages = ["klipper_auto_image"]
+
+[tool.ruff.lint]
+logger-objects = ["klipper_auto_image.custom_logger"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

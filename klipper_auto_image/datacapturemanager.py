@@ -1,50 +1,57 @@
 import json
-from collections import defaultdict
-from datetime import datetime
-from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from klipper_auto_image import custom_logger as logger
-from klipper_auto_image.utils import PrintSession, SubscriptionUpdate
-
-TZ = ZoneInfo("Europe/Oslo")
-import anyio
+from klipper_auto_image.utils import (
+    PrintSession,
+    SubscriptionResponse,
+    SubscriptionUpdate,
+)
 
 
 class DataCaptureManager:
-    def __init__(self):
-        self.sensor_objects = {
-            "temperature_sensor": None,  # replace?
-            "temperature_fan": None,  # replace?
-            "extruder": [],  # replace?
-            "heater_bed": [],  # replace?
-        }
-        self._sensor_recordings = defaultdict(list)
-        self._current_print_sesssion = None  # unused
+    def __init__(self, printer_objects):
+        self._printer_objects = printer_objects
+        self._file = None
+        self._last_known_reading = {}
 
-    def reset(self, session: PrintSession):
+    def _close_file(self):
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+    def start_session(self, session: PrintSession):
         logger.debug("New data capture session started")
-        self._sensor_recordings = defaultdict(list)
-        self._current_print_session = session  # unused
+        self._close_file()
+        file_path = session.data_out_dir / "sensor_data.jsonl"
+        try:
+            self._file = open(file_path, "w", buffering=1, encoding="utf-8")  # noqa: SIM115
+        except OSError as e:
+            logger.warning("Error when opening file: %s", e)
 
-    async def dump_data(self, file_path: Path):
-        async with await anyio.open_file(file_path, "w", encoding="utf-8") as fp:
-            await fp.write(
-                json.dumps(self._sensor_recordings, ensure_ascii=False, indent=4)
-            )
+    def end_session(self):
+        self._close_file()
 
-    def push_data(self, msg: SubscriptionUpdate, print_uuid):
-        for sensor_name, fields in msg.changed_objects.items():
-            for obj in self.sensor_objects:
-                if obj in sensor_name:
-                    recording = {
-                        "temperature": fields.get("temperature"),
-                        "target": fields.get("target"),
-                        "power": fields.get("power"),
-                        "moonraker_time": msg.moonraker_time,
-                        "id": str(print_uuid),
-                        "time": datetime.now(TZ).strftime("%Y%m%d-%H%M%S"),
-                    }
-                    self._sensor_recordings[sensor_name].append(recording)
-
-        return []
+    def push_data(self, msg: SubscriptionUpdate | SubscriptionResponse):
+        if self._file is None:
+            return
+        for object_name, fields in msg.objects.items():
+            if object_name not in self._printer_objects:
+                continue
+            # Get the previously recorded values (a dict) for the printer object at hand.
+            # If the printer object has no previous recording, an empty dict is returned.
+            # Example:
+            # current = {"temperature": 214.8, "target": 215.0, "power": 0.40}
+            # current.update({"temperature": 214.9})
+            # current will then be {"temperature": 214.9, "target": 215.0, "power": 0.40}
+            current = self._last_known_reading.setdefault(object_name, {})
+            current.update(fields)
+            recording = {
+                "object": object_name,
+                "eventtime": msg.moonraker_time,
+                "time": msg.registered_time.isoformat(),
+                "values": current,
+            }
+            try:
+                self._file.write(json.dumps(recording) + "\n")
+            except OSError as e:
+                logger.warning("Write error: %s", e)

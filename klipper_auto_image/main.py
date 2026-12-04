@@ -11,23 +11,26 @@ from klipper_auto_image.statemachine import PrinterStateMachine
 
 
 async def _run(cfg) -> None:
-    printer_state_machine = PrinterStateMachine(cfg)
-    data_capture_manager = DataCaptureManager()
-    moonraker_connector = MoonrakerConnector(cfg)
-    camera_manager = CameraManager()
+    printer_state_machine = PrinterStateMachine(cfg.post_printing_time)
+    data_capture_manager = DataCaptureManager(cfg.printer_objects)
+    moonraker_connector = MoonrakerConnector(cfg.ws_uri)
+    frame_queue = asyncio.Queue(maxsize=10)
+    camera_manager = CameraManager(cfg.cam, cfg.fps, frame_queue=frame_queue)
     controller = Controller(
-        cfg=cfg,
         moonraker_connector=moonraker_connector,
-        printer_state_machine=printer_state_machine,
+        state_machine=printer_state_machine,
         data_capture_manager=data_capture_manager,
         camera_manager=camera_manager,
         defect_detectors=[],
+        printer_objects=cfg.printer_objects,
+        output_dir=cfg.output_dir,
+        frame_queue=frame_queue,
     )
     try:
         async with asyncio.TaskGroup() as tg:
             tg.create_task(moonraker_connector.run())
             tg.create_task(controller.run())
-            tg.create_task(camera_manager.run(controller.should_gather_data))
+            tg.create_task(camera_manager.run())
             # tg.create_task(defect_detector.run())
     except Exception:
         logger.info("Task group failed, shutting down")

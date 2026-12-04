@@ -1,67 +1,73 @@
 # import asyncio
 import asyncio
-import json
 
 # from collections import defaultdict
-from datetime import datetime
+import datetime
+import json
+from pathlib import Path
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import anyio
-import cv2 as opencv
 
-# from pathlib import Path # anyio also has path
 from klipper_auto_image import custom_logger as logger
 from klipper_auto_image.cameramanager import CameraManager
 from klipper_auto_image.datacapturemanager import DataCaptureManager
+from klipper_auto_image.exceptions import (
+    MoonrakerError,
+)
 
 # from klipper_auto_image.defectdetection import DefectDetector
 from klipper_auto_image.moonrakerconnector import MoonrakerConnector
 from klipper_auto_image.statemachine import PrinterStateMachine
 from klipper_auto_image.utils import (
+    Action,
     DefectDetector,
-    FrameDetection,
+    EndSession,
     ImageDefectDetector,
+    KlippyState,
+    KlippyStateUpdate,
+    Message,
+    MissingType,
     MoonrakerConnected,
-    # PrinterStateUpdate,
-    PrintJobStateUpdate,
     PrintSession,
-    ServerInfo,
-    StartPostPrintSession,
-    StartPrintSession,
-    StateUpdate,
+    StartCapture,
+    StartSession,
+    StopCapture,
+    SubscriptionResponse,
     SubscriptionUpdate,
+    Tick,
 )
 
 TZ = ZoneInfo("Europe/Oslo")
+METADATA_RETRY_INTERVAL = 5
 
 
 class Controller:
     def __init__(
         self,
-        printer_state_machine: PrinterStateMachine,
+        state_machine: PrinterStateMachine,
         data_capture_manager: DataCaptureManager,
         moonraker_connector: MoonrakerConnector,
         camera_manager: CameraManager,
         defect_detectors: list[DefectDetector],
-        cfg,
+        printer_objects: dict,
+        output_dir: Path,
+        frame_queue=None,
     ):
         self._data_capture_manager = data_capture_manager
-        self._printer_state_machine = printer_state_machine
+        self._state_machine = state_machine
         self._moonraker_connector = moonraker_connector
         self._camera_manager = camera_manager
         self._defect_detectors = defect_detectors
-        self._cfg = cfg
-        # self._print_session: PrintSession
-        self._print_session = PrintSession(
-            started_at=datetime.now(TZ),
-            current_layer=99999999,
-            post_printing_started_at=datetime.now(TZ),
-            moonraker_time=99999999,
-            print_session_id=None,
-            metadata_saved=False,
-            data_out_dir=self._cfg.output_dir,
-        )
+        self._printer_objects = printer_objects
+        self._output_dir = output_dir
+        self._frame_queue = frame_queue
+        self._capturing = False
+        self._metadata_task = None
+        self._metadata_last_attempt = datetime.datetime.min.replace(tzinfo=TZ)
+        self._klippy_state = MissingType.MISSING
+        self._print_session = MissingType.MISSING
 
     async def run(self):
         async with asyncio.TaskGroup() as tg:
@@ -73,38 +79,160 @@ class Controller:
                 tg.create_task(self._read_detections_loop())
 
     async def _moonraker_connector_loop(self):
+
         while True:
-            await self._moonraker_connector.wait_until_connected()
             try:
-                await self._moonraker_connector.subscribe(
-                    self._data_capture_manager.sensor_objects
+                msg = await asyncio.wait_for(
+                    self._moonraker_connector.next_msg(), timeout=1.0
                 )
-            except ConnectionError:
-                logger.debug("Failed to subscribe. Connection not ready.")
-                await asyncio.sleep(0.5)
-                continue
- 
-            while True:
-                msg = await self._moonraker_connector.next_msg()
-                if isinstance(msg, StateUpdate):
-                    logger.debug("StateUpdate: %s", msg)
-                    actions = self._printer_state_machine.apply(msg)
-                    await self._handle_actions(actions)
-                elif isinstance(msg, ServerInfo):
-                    logger.debug("ServerInfo: %s", msg)
-                    if not msg.ready:
-                        break
-                elif isinstance(msg, MoonrakerConnected):
-                    logger.debug("MoonrakerConnected: %s", msg)
-                    if not msg.connection_up:
-                        break
-                elif isinstance(msg, SubscriptionUpdate):
-                    actions = await self._handle_subscription_msg(msg)
-                    await self._handle_actions(actions)
+            except TimeoutError:
+                msg = Tick(registered_time=datetime.datetime.now(TZ))
+
+            try:
+                await self._handle_msg(msg)
+            except Exception:
+                logger.exception("Failed to handle %s", msg)
+
+    async def _handle_msg(self, msg: Message):
+        actions = self._state_machine.apply(msg)
+        await self._execute(actions)
+
+        if (
+            isinstance(msg, (SubscriptionResponse, SubscriptionUpdate))
+            and self._capturing
+            and self._print_session != MissingType.MISSING
+        ):
+            self._data_capture_manager.push_data(msg)
+
+        if isinstance(msg, MoonrakerConnected) and not msg.connection_up:
+            self._klippy_state = MissingType.MISSING
+
+        elif isinstance(msg, KlippyStateUpdate):
+            if (
+                self._klippy_state != KlippyState.READY
+                and msg.klippy_state == KlippyState.READY
+            ):
+                await self.subscribe()
+
+            self._klippy_state = msg.klippy_state
+
+        if (
+            self._print_session != MissingType.MISSING
+            and not self._print_session.metadata_saved
+            and (self._metadata_task is None or self._metadata_task.done())
+            and datetime.datetime.now(TZ) - self._metadata_last_attempt
+            >= datetime.timedelta(seconds=METADATA_RETRY_INTERVAL)
+        ):
+            self._metadata_last_attempt = datetime.datetime.now(TZ)
+            self._metadata_task = asyncio.create_task(self.update_metadata())
+
+    async def subscribe(self):
+        try:
+            msg = await self._moonraker_connector.query("printer.objects.list", {})
+            available_objects = msg["result"]["objects"]
+            logger.info(
+                "Available printer objects:\n%s\nTo log data for these objects, add them to the configuration file.",
+                "\n".join(sorted(available_objects)),
+            )
+            new_printer_objects = {}
+            for key, val in self._printer_objects.items():
+                if key not in available_objects:
+                    logger.info(
+                        "Configured printer object %s is not available. Ignoring it.",
+                        key,
+                    )
+                else:
+                    new_printer_objects[key] = val
+            logger.info(
+                "Will subscribe to the following objects:\n%s",
+                "\n".join(sorted(new_printer_objects)),
+            )
+            objects = {**new_printer_objects, "print_stats": None}
+            response = await self._moonraker_connector.subscribe(objects)
+        except MoonrakerError as e:
+            logger.debug("Failed to subscribe: %s", e)
+        else:
+            await self._handle_msg(response)
+
+    async def _execute(self, actions: list[Action]):
+        for action in actions:
+            if isinstance(action, StartSession):
+                await self._start_session(action.session_id, action.started_at)
+            elif isinstance(action, EndSession):
+                await self._end_session()
+            elif isinstance(action, StartCapture):
+                await self._start_capture()
+            elif isinstance(action, StopCapture):
+                await self._stop_capture()
+
+    async def _start_session(self, session_id: UUID, started_at: datetime.datetime):
+        logger.debug("Preparing new print session")
+        output_dir = self._output_dir / started_at.strftime("%Y%m%d-%H%M%S")
+        self._print_session = PrintSession(
+            started_at=started_at,
+            print_session_id=session_id,
+            data_out_dir=output_dir,
+        )
+        self._print_session.data_out_dir.mkdir(parents=True, exist_ok=True)
+        self._data_capture_manager.start_session(self._print_session)
+        self._camera_manager.start_session(self._print_session)
+
+    async def _end_session(self):
+        logger.debug("Ending print session")
+        if self._print_session == MissingType.MISSING:
+            logger.error("No active session to end!")
+            return
+        # file_path = self._print_session.data_out_dir / "sensor_data.json"
+        # await self._data_capture_manager.dump_data(file_path)
+        self._data_capture_manager.end_session()
+        self._camera_manager.end_session()
+        self._print_session = MissingType.MISSING
+
+    async def _start_capture(self):
+        logger.debug("Starting capture")
+        self._camera_manager.start_capture()
+        self._capturing = True
+
+    async def _stop_capture(self):
+        logger.debug("Stopping capture")
+        self._camera_manager.stop_capture()
+        self._capturing = False
+
+    async def update_metadata(self):
+        try:  # scheduled taks, must wrap the whole body to catch
+            if self._print_session == MissingType.MISSING:
+                return
+            session = self._print_session
+            method = "server.history.list"
+            params = {"limit": 1, "order": "desc"}
+            try:
+                msg = await self._moonraker_connector.query(method, params)
+            except MoonrakerError as e:
+                logger.debug("Moonraker error: %s", e)
+                return
+
+            jobs = msg.get("result", {}).get("jobs", [])
+            metadata = jobs[0] if jobs else None
+            if metadata is not None:
+                logger.debug("Metadata: %s", metadata)
+                file_dir = session.data_out_dir
+                file_dir.mkdir(parents=True, exist_ok=True)
+                file_path = file_dir / "metadata.json"
+                async with await anyio.open_file(
+                    file_path, "w", encoding="utf-8"
+                ) as fp:
+                    await fp.write(json.dumps(metadata, ensure_ascii=False, indent=4))
+                session.metadata_saved = True
+                logger.debug("Saved metadata to %s", file_path)
+        except Exception:
+            logger.exception("Failed to save metadata")
 
     async def _frame_transfer_loop(self, detector):
+        if self._frame_queue is None:
+            logger.info("No queue supplied, will not perform defect detection")
+            return
         while True:
-            frame = await self._camera_manager.next_frame()
+            frame = await self._frame_queue.get()
             await detector.push_frame(frame)
 
     async def _read_detections_loop(self):
@@ -126,91 +254,3 @@ class Controller:
                 detection = await defect_detector.next_result()
                 logger.info("New detection!")
                 # await _write_detection_to_file(detection)
-
-    async def _handle_subscription_msg(self, msg: SubscriptionUpdate):
-        # logger.debug("New subscription msg: %s", msg)
-        actions = []
-        stats = msg.changed_objects.get("print_stats", {})
-        if "info" in stats:
-            self._print_session.current_layer = stats["info"]["current_layer"] or 0
-
-        if not self.should_gather_data():
-            return actions
-
-        post_printing = self._printer_state_machine.post_printing
-        if post_printing:
-            start = self._print_session.post_printing_started_at
-            if start is None:  # if not initialised yet - it should be...
-                start = datetime.now(TZ)
-                self._print_session.post_printing_started_at = start
-            elapsed_time = (datetime.now(TZ) - start).total_seconds()
-            post_printing_done = elapsed_time >= self._cfg.post_printing_time
-            if post_printing_done:
-                logger.debug("Post printing data capture finished")
-                update = PrintJobStateUpdate(printjob_state="data_capture_finished")
-                await self._end_print_session()
-                self._printer_state_machine.apply(
-                    update
-                )  # dont care about actions returned
-                return actions
-
-        actions = self._data_capture_manager.push_data(
-            msg, self._print_session.print_session_id
-        )
-        return actions
-
-    async def _handle_actions(self, actions):
-        for action in actions:
-            if isinstance(action, StartPrintSession):
-                await self._start_print_session(action.session_id, action.started_at)
-            elif isinstance(action, StartPostPrintSession):
-                self._start_post_print_session(action.started_at)
-
-    async def _start_print_session(self, session_id: UUID, started_at: datetime):
-        logger.debug("Preparing new print session")
-        output_dir = self._cfg.output_dir / datetime.now(TZ).strftime("%Y%m%d-%H%M%S")
-        self._print_session = PrintSession(
-            started_at=started_at,
-            current_layer=0,
-            post_printing_started_at=None,
-            moonraker_time=99999999,
-            print_session_id=session_id,
-            metadata_saved=False,
-            data_out_dir=output_dir,
-        )
-        self._data_capture_manager.reset(self._print_session)
-        self._camera_manager.configure(
-            self._print_session, self._cfg.cam, self._cfg.fps
-        )
-        await self.update_metadata()
-
-    def _start_post_print_session(self, started_at: datetime):
-        logger.debug("Started post printing data capture")
-        self._print_session.post_printing_started_at = started_at
-
-    async def _end_print_session(self):
-        logger.debug("Ending print session")
-        file_path = self._print_session.data_out_dir / "sensor_data.json"
-        await self._data_capture_manager.dump_data(file_path)
-
-    async def update_metadata(self):
-        method = "server.history.list"
-        params = {"limit": 1, "order": "desc"}
-        msg = await self._moonraker_connector.query(method, params)
-        jobs = msg.get("result", {}).get("jobs", [])
-        metadata = jobs[0] if jobs else None
-        if metadata is not None:
-            logger.debug("Metadata: %s", metadata)
-            file_dir = self._print_session.data_out_dir
-            file_dir.mkdir(parents=True, exist_ok=True)
-            file_path = file_dir / "metadata.json"
-            async with await anyio.open_file(file_path, "w", encoding="utf-8") as fp:
-                await fp.write(json.dumps(metadata, ensure_ascii=False, indent=4))
-            self._print_session.metadata_saved = True
-            logger.debug("Saved metadata to %s", file_path)
-
-    def should_gather_data(self):
-        return bool(
-            self._printer_state_machine.printing
-            and (self._print_session.current_layer >= 1)
-        )
