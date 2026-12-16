@@ -280,21 +280,14 @@ class MoonrakerConnector:
             else:
                 result = msg["result"]
                 klippy_state = result["klippy_state"]
-                # klippy_connected = result["klippy_connected"]
 
                 try:
                     normalised_state = KlippyState(klippy_state)
                 except ValueError:
                     logger.warning("Unknown state: %s", klippy_state)
                     normalised_state = MissingType.MISSING
-                # msg = ServerInfo(
-                #     klippy_connected=klippy_connected, klippy_state=normalised_state
-                # )  # two sent here!? will deal with this later
-                # self._put_notification(msg)
 
-                msg = KlippyStateUpdate(
-                    klippy_state=normalised_state
-                )  # two sent here!? will deal with this later
+                msg = KlippyStateUpdate(klippy_state=normalised_state)
                 self._put_notification(msg)
 
             await asyncio.sleep(delay)

@@ -8,8 +8,6 @@ from pathlib import Path
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-import anyio
-
 from klipper_auto_image import custom_logger as logger
 from klipper_auto_image.cameramanager import CameraManager
 from klipper_auto_image.datacapturemanager import DataCaptureManager
@@ -41,6 +39,12 @@ from klipper_auto_image.utils import (
 
 TZ = ZoneInfo("Europe/Oslo")
 METADATA_RETRY_INTERVAL = 5
+
+
+def _write_json(file_path: Path, data):
+    # Blocking, run with asyncio.to_thread
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    file_path.write_text(json.dumps(data, ensure_ascii=False, indent=4), encoding="utf-8")
 
 
 class Controller:
@@ -215,13 +219,8 @@ class Controller:
             metadata = jobs[0] if jobs else None
             if metadata is not None:
                 logger.debug("Metadata: %s", metadata)
-                file_dir = session.data_out_dir
-                file_dir.mkdir(parents=True, exist_ok=True)
-                file_path = file_dir / "metadata.json"
-                async with await anyio.open_file(
-                    file_path, "w", encoding="utf-8"
-                ) as fp:
-                    await fp.write(json.dumps(metadata, ensure_ascii=False, indent=4))
+                file_path = session.data_out_dir / "metadata.json"
+                await asyncio.to_thread(_write_json, file_path, metadata)
                 session.metadata_saved = True
                 logger.debug("Saved metadata to %s", file_path)
         except Exception:

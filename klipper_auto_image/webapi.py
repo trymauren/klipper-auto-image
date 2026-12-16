@@ -25,7 +25,7 @@ def run():
     async def lifespan(app: FastAPI):
         cfg = app.state.cfg
         printer_state_machine = PrinterStateMachine(cfg)
-        data_capture_manager = DataCaptureManager()
+        data_capture_manager = DataCaptureManager(cfg)
         moonraker_connector = MoonrakerConnector(cfg)
         camera_manager = CameraMonitor()
 
@@ -37,7 +37,7 @@ def run():
         controller = Controller(
             cfg=cfg,
             moonraker_connector=moonraker_connector,
-            printer_state_machine=printer_state_machine,
+            state_machine=printer_state_machine,
             data_capture_manager=data_capture_manager,
             camera_manager=camera_manager,
             defect_detectors=[defect_detector],
@@ -48,7 +48,7 @@ def run():
             tasks = [
                 tg.create_task(moonraker_connector.run()),
                 tg.create_task(controller.run()),
-                tg.create_task(camera_manager.run(controller.should_gather_data)),
+                tg.create_task(camera_manager.run(controller.capturing)),
                 tg.create_task(defect_detector.run()),
             ]
             try:

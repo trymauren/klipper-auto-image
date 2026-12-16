@@ -453,7 +453,6 @@ name = "klipper-auto-image"
 version = "0.0.1"
 source = { editable = "." }
 dependencies = [
-    { name = "anyio" },
     { name = "fastapi", extra = ["standard"] },
     { name = "httpx" },
     { name = "onnxruntime" },
@@ -470,7 +469,6 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "anyio", specifier = ">=4.15.1" },
     { name = "fastapi", extras = ["standard"], specifier = ">=0.142.4" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "onnxruntime", specifier = ">=1.30.0" },

@@ -194,10 +194,3 @@ def check_ws_uri(websocket_uri):
         )
     if "ws" not in result.scheme:
         raise exceptions.InvalidConfigError("Websocket URI misses 'ws' in scheme")
-
-
-def get_hostname_port(websocket_uri):
-    """Parses hostname and port from uri"""
-    check_ws_uri(websocket_uri)
-    result = urllib.parse.urlsplit(websocket_uri)
-    return result.hostname, result.port

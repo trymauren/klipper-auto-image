@@ -179,11 +179,6 @@ class PrinterObjectsUpdate(Message):
 
 
 @dataclass
-class QueryResponse(PrinterObjectsUpdate):
-    pass
-
-
-@dataclass
 class SubscriptionUpdate(PrinterObjectsUpdate):
     pass
 
@@ -197,20 +192,6 @@ class SubscriptionResponse(PrinterObjectsUpdate):
         if self.objects_status in [None, MissingType.MISSING]:
             return {}
         return self.objects_status
-
-
-@dataclass
-class ServerInfo(Message):
-    klippy_connected: bool
-    klippy_state: KlippyState | MissingType
-    registered_time: datetime = field(default_factory=lambda: datetime.now(TZ))
-
-    def __str__(self):
-        return f"Klippy connected: {self.klippy_connected}. Klippy state: {self.klippy_state}"
-
-    @property
-    def ready(self):
-        return self.klippy_connected and (self.klippy_state == KlippyState.READY)
 
 
 @dataclass
