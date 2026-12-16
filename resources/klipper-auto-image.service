@@ -6,9 +6,9 @@ After=udev.service crowsnest.service network-online.target
 [Service]
 Type=simple
 User=__USER__
-WorkingDirectory=/home/__USER__/klipper-auto-image
-ExecStart=/bin/bash /usr/local/bin/klipper-auto-image --config /home/__USER__/printer_data/config/klipper-auto-image.conf -v
-Restart=on-failure
+WorkingDirectory=__REPO_DIR__
+ExecStart=__REPO_DIR__/.venv/bin/python __REPO_DIR__/run.py --config /home/__USER__/printer_data/config/klipper-auto-image.conf -v
+Restart=always
 RestartSec=5
 
 [Install]
