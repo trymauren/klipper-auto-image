@@ -24,6 +24,9 @@ packages = ["klipper_auto_image"]
 [tool.ruff.lint]
 logger-objects = ["klipper_auto_image.custom_logger"]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
